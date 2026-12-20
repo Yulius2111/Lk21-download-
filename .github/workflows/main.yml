@@ -1,0 +1,109 @@
+name: Unzip proyek lalu build APK (arm64)
+
+# Cara pakai: upload satu file .zip proyek (mis. Maglev-native.zip) ke root repo.
+# Workflow otomatis jalan: pilih zip yang paling baru di-commit, unzip, build Rust ad blocker + APK arm64,
+# lalu APK-nya muncul di Releases (gampang diunduh dari HP) dan di Artifacts.
+
+on:
+  push:
+    paths:
+      - '*.zip'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write   # perlu untuk membuat Release berisi APK
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pilih zip terbaru lalu unzip
+        run: |
+          set -e
+          ZIP=""
+          best=0
+          for f in *.zip; do
+            [ -e "$f" ] || continue
+            t=$(git log -1 --format=%ct -- "$f")
+            t=${t:-0}
+            if [ "$t" -ge "$best" ]; then best=$t; ZIP="$f"; fi
+          done
+          if [ -z "$ZIP" ]; then echo "::error::Tidak ada file .zip di root repo"; exit 1; fi
+          echo "Memakai: $ZIP"
+          rm -rf app_src && mkdir app_src
+          unzip -q "$ZIP" -d app_src -x '__MACOSX/*'
+          # Kalau isi zip dibungkus satu folder, pakai folder itu sebagai akar proyek.
+          SETTINGS=$(find app_src -maxdepth 3 -name 'settings.gradle*' | head -1)
+          if [ -z "$SETTINGS" ]; then echo "::error::settings.gradle tidak ketemu di dalam $ZIP"; exit 1; fi
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          echo "SRC=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.SRC }}/native/maglev-core
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: true
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Build ad blocker (arm64)
+        working-directory: ${{ env.SRC }}/native/maglev-core
+        run: cargo ndk -t arm64-v8a --platform 24 -o ../../app/src/main/jniLibs build --release
+
+      - name: Filter lists
+        working-directory: ${{ env.SRC }}
+        run: |
+          node scripts/build-filter-lists.js app/src/main/assets/filters
+          node scripts/build-filter-resources.js app/src/main/assets/filter-resources.json
+
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.13' }
+
+      - name: Build APK
+        working-directory: ${{ env.SRC }}
+        run: |
+          for i in 1 2 3; do gradle assembleRelease --stacktrace && exit 0; sleep 90; done
+          exit 1
+
+      - name: Beri nama APK
+        run: |
+          cp "$SRC"/app/build/outputs/apk/release/*.apk "Maglev-build-${{ github.run_number }}.apk"
+          ls -lh Maglev-build-*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-apk
+          path: Maglev-build-*.apk
+
+      - name: Release (APK siap unduh dari HP)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build #${{ github.run_number }}
+          body: "Dibuild dari ${{ env.ZIP }}"
+          prerelease: true
+          files: Maglev-build-*.apk
